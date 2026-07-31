@@ -1,0 +1,1269 @@
+{
+  "name": "AI Placement Coach",
+  "nodes": [
+
+    {
+      "parameters": {
+        "updates": ["message"],
+        "additionalFields": {}
+      },
+      "id": "01-telegram-trigger",
+      "name": "📱 Telegram Bot Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 400],
+      "webhookId": "ai-placement-coach-webhook",
+      "credentials": {
+        "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" }
+      },
+      "notes": "Entry point. Receives all messages including documents, images, and text."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// SESSION MANAGER\n// Creates a unique session ID for every upload\n// ================================================================\nconst msg = $input.first().json;\nconst message = msg.message || msg.edited_message || {};\nconst chat = message.chat || {};\nconst from = message.from || {};\n\n// Generate unique session ID\nconst timestamp = Date.now();\nconst sessionId = `TG_${from.id || 'anon'}_${timestamp}`;\n\n// Detect incoming content type\nlet contentType = 'unknown';\nlet fileId = null;\nlet fileName = null;\nlet mimeType = null;\nlet textContent = null;\nlet companyName = null;\n\nif (message.document) {\n  contentType = 'document';\n  fileId = message.document.file_id;\n  fileName = message.document.file_name || 'unknown';\n  mimeType = message.document.mime_type || '';\n} else if (message.photo) {\n  contentType = 'image';\n  const photos = message.photo;\n  fileId = photos[photos.length - 1].file_id; // largest photo\n  mimeType = 'image/jpeg';\n} else if (message.text) {\n  textContent = message.text;\n  // Simple heuristic: if text > 200 chars, likely a JD\n  contentType = textContent.length > 200 ? 'text_jd' : 'text_command';\n  // Try to extract company name from text commands\n  const companyMatch = textContent.match(/company:\\s*([^\\n]+)/i);\n  if (companyMatch) companyName = companyMatch[1].trim();\n} else if (message.caption) {\n  textContent = message.caption;\n  const companyMatch = textContent.match(/company:\\s*([^\\n]+)/i);\n  if (companyMatch) companyName = companyMatch[1].trim();\n}\n\n// Determine file extension\nlet fileExtension = 'unknown';\nif (fileName) {\n  fileExtension = fileName.split('.').pop().toLowerCase();\n} else if (mimeType) {\n  const mimeMap = {\n    'application/pdf': 'pdf',\n    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',\n    'application/msword': 'doc',\n    'text/plain': 'txt',\n    'image/jpeg': 'jpg',\n    'image/png': 'png',\n    'image/webp': 'webp'\n  };\n  fileExtension = mimeMap[mimeType] || 'unknown';\n}\n\nreturn [{\n  json: {\n    sessionId,\n    timestamp,\n    telegramUserId: String(from.id || ''),\n    telegramUsername: from.username || from.first_name || 'User',\n    telegramChatId: String(chat.id || ''),\n    messageId: message.message_id,\n    contentType,\n    fileId,\n    fileName,\n    mimeType,\n    fileExtension,\n    textContent,\n    companyName,\n    rawMessage: message\n  }\n}];"
+      },
+      "id": "02-session-manager",
+      "name": "🔑 Session Manager",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 400],
+      "notes": "Generates unique session ID, parses Telegram message metadata, identifies content type."
+    },
+
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "sessions",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.sessionId }}",
+            "telegram_user_id": "={{ $json.telegramUserId }}",
+            "telegram_chat_id": "={{ $json.telegramChatId }}",
+            "telegram_username": "={{ $json.telegramUsername }}",
+            "status": "active",
+            "metadata": "={{ JSON.stringify({ company_name: $json.companyName, content_type: $json.contentType }) }}"
+          }
+        },
+        "options": { "onConflict": "ignore" }
+      },
+      "id": "03-save-session",
+      "name": "💾 Save Session to Supabase",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 400],
+      "credentials": {
+        "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" }
+      },
+      "notes": "Persists session to Supabase for state management and audit trail."
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('🔑 Session Manager').item.json.telegramChatId }}",
+        "text": "=🤖 *AI Placement Coach* activated!\\n\\n📋 Session: `{{ $('🔑 Session Manager').item.json.sessionId }}`\\n⏳ Analysing your upload... This may take 2-3 minutes.\\n\\n_Processing: {{ $('🔑 Session Manager').item.json.contentType }}_",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "04-ack-message",
+      "name": "📤 Send Acknowledgement",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [680, 560],
+      "credentials": {
+        "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" }
+      },
+      "notes": "Immediately acknowledges the upload so user knows processing has begun."
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $('🔑 Session Manager').item.json.fileId }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "05-has-file-check",
+      "name": "📎 Has File?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 400],
+      "notes": "Routes to file download if a file was uploaded, or directly to text processing."
+    },
+
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "getFile",
+        "fileId": "={{ $('🔑 Session Manager').item.json.fileId }}"
+      },
+      "id": "06-download-file",
+      "name": "⬇️ Download File from Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1120, 300],
+      "credentials": {
+        "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" }
+      },
+      "notes": "Downloads file from Telegram servers using file_id."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// DOCUMENT TYPE DETECTOR\n// STEP 1: Classify document as Resume, JD, or Unknown\n// ================================================================\nconst sessionData = $('🔑 Session Manager').item.json;\nconst fileExtension = sessionData.fileExtension?.toLowerCase() || 'txt';\nlet extractedText = '';\n\n// Get text from previous step\nif ($input.first().json.text) {\n  extractedText = $input.first().json.text;\n} else if ($input.first().json.data) {\n  // Binary data - text extraction happens in next step\n  extractedText = '[BINARY_FILE_NEEDS_EXTRACTION]';\n} else if (sessionData.textContent) {\n  extractedText = sessionData.textContent;\n}\n\n// Heuristic classification using keyword scoring\nconst text = extractedText.toLowerCase();\n\n// Resume indicators\nconst resumeKeywords = [\n  'education', 'work experience', 'skills', 'projects', 'certifications',\n  'objective', 'summary', 'employment history', 'achievements', 'references',\n  'linkedin.com/in/', 'github.com/', 'gpa', 'bachelor', 'master', 'phd',\n  'worked at', 'responsible for', 'developed', 'designed', 'implemented'\n];\n\n// JD indicators\nconst jdKeywords = [\n  'job description', 'job title', 'we are looking for', 'responsibilities',\n  'requirements', 'qualifications', 'what you will do', 'about the role',\n  'minimum qualifications', 'preferred qualifications', 'what we offer',\n  'equal opportunity', 'apply now', 'salary range', 'benefits',\n  'job type', 'full-time', 'department', 'reports to', 'location'\n];\n\nlet resumeScore = 0;\nlet jdScore = 0;\n\nfor (const kw of resumeKeywords) {\n  if (text.includes(kw)) resumeScore++;\n}\nfor (const kw of jdKeywords) {\n  if (text.includes(kw)) jdScore++;\n}\n\n// Force classify by file name hints\nconst fileName = sessionData.fileName?.toLowerCase() || '';\nif (fileName.includes('resume') || fileName.includes('cv')) resumeScore += 10;\nif (fileName.includes('jd') || fileName.includes('job') || fileName.includes('description')) jdScore += 10;\n\n// Override if user specified via text\nif (sessionData.textContent) {\n  const userText = sessionData.textContent.toLowerCase();\n  if (userText.includes('this is my resume') || userText.includes('my cv')) resumeScore += 20;\n  if (userText.includes('job description') || userText.includes('this is the jd')) jdScore += 20;\n}\n\n// Determine document type\nlet docType = 'unknown';\nif (resumeScore > jdScore && resumeScore >= 3) docType = 'resume';\nelse if (jdScore > resumeScore && jdScore >= 3) docType = 'job_description';\nelse if (sessionData.contentType === 'text_jd') docType = 'job_description';\n\nreturn [{\n  json: {\n    ...sessionData,\n    docType,\n    resumeScore,\n    jdScore,\n    extractedText: extractedText === '[BINARY_FILE_NEEDS_EXTRACTION]' ? '' : extractedText,\n    needsExtraction: extractedText === '[BINARY_FILE_NEEDS_EXTRACTION]',\n    binaryData: $input.first().binary || null\n  }\n}];"
+      },
+      "id": "07-doc-type-detector",
+      "name": "🔍 STEP 1: Detect Document Type",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 400],
+      "notes": "Classifies uploaded document as Resume, Job Description, or Unknown using keyword scoring heuristics."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// TEXT EXTRACTOR\n// STEP 2: Extract text from PDF, DOCX, Image, or Plain Text\n// ================================================================\nconst data = $input.first().json;\nconst fileExtension = data.fileExtension?.toLowerCase() || 'txt';\n\n// If already have text, pass through\nif (data.extractedText && data.extractedText.length > 50) {\n  return [{ json: { ...data, textExtractionMethod: 'direct', extractionComplete: true } }];\n}\n\n// Route to appropriate extraction method\nlet extractionMethod = 'unknown';\nif (['pdf'].includes(fileExtension)) {\n  extractionMethod = 'pdf';\n} else if (['docx', 'doc'].includes(fileExtension)) {\n  extractionMethod = 'docx';\n} else if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'].includes(fileExtension)) {\n  extractionMethod = 'ocr';\n} else if (['txt', 'text', 'md'].includes(fileExtension)) {\n  extractionMethod = 'plaintext';\n} else if (data.mimeType?.includes('image')) {\n  extractionMethod = 'ocr';\n} else if (data.mimeType?.includes('pdf')) {\n  extractionMethod = 'pdf';\n}\n\nreturn [{ json: { ...data, extractionMethod, extractionComplete: false } }];"
+      },
+      "id": "08-text-extractor-router",
+      "name": "📄 STEP 2: Text Extraction Router",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 400],
+      "notes": "Routes document to the correct text extraction method based on file type."
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.extractionMethod }}",
+              "rightValue": "ocr",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "09-needs-ocr",
+      "name": "🖼️ Needs OCR?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1780, 400],
+      "notes": "Splits workflow: images go to OCR via OpenAI Vision, others use document extraction."
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=You are an expert OCR system. Extract ALL text from this image with perfect accuracy. Preserve formatting, line breaks, and structure as much as possible. Return ONLY the extracted text, nothing else.",
+              "contentType": "multipleImages",
+              "images": [{ "type": "base64", "dataPropertyName": "data", "mimeType": "image/jpeg" }]
+            }
+          ]
+        },
+        "options": { "maxTokens": 4096, "temperature": 0 }
+      },
+      "id": "10-ocr-vision",
+      "name": "👁️ OCR via OpenAI Vision",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [2000, 300],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Uses GPT-4o Vision for OCR on images and scanned PDFs."
+    },
+
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {}
+      },
+      "id": "11-extract-pdf-docx",
+      "name": "📑 Extract PDF/DOCX Text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [2000, 500],
+      "notes": "n8n native node to extract text from PDF and DOCX files."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// TEXT CONSOLIDATOR\n// Merges all extraction outputs into a single clean text\n// ================================================================\nconst prevData = $('📄 STEP 2: Text Extraction Router').item.json;\nlet extractedText = '';\nlet ocrUsed = false;\nlet extractionConfidence = 0.9;\n\ntry {\n  // From OCR path\n  if ($input.first().json.message?.content) {\n    extractedText = $input.first().json.message.content;\n    ocrUsed = true;\n    extractionConfidence = 0.85;\n  }\n  // From PDF/DOCX extraction\n  else if ($input.first().json.text) {\n    extractedText = $input.first().json.text;\n  }\n  // From direct text input\n  else if (prevData.textContent) {\n    extractedText = prevData.textContent;\n    extractionConfidence = 1.0;\n  }\n} catch(e) {\n  extractedText = prevData.extractedText || prevData.textContent || '';\n}\n\n// Clean text\nextractedText = extractedText\n  .replace(/\\r\\n/g, '\\n')\n  .replace(/\\r/g, '\\n')\n  .replace(/[ \\t]+/g, ' ')\n  .replace(/\\n{4,}/g, '\\n\\n\\n')\n  .trim();\n\n// Truncate if too long (GPT-4o context limit safety)\nconst MAX_CHARS = 50000;\nif (extractedText.length > MAX_CHARS) {\n  extractedText = extractedText.substring(0, MAX_CHARS) + '\\n\\n[TRUNCATED - Document too long]';\n}\n\nreturn [{\n  json: {\n    ...prevData,\n    extractedText,\n    ocrUsed,\n    extractionConfidence,\n    textLength: extractedText.length,\n    extractionComplete: true\n  }\n}];"
+      },
+      "id": "12-text-consolidator",
+      "name": "🔗 Consolidate Extracted Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2220, 400],
+      "notes": "Merges text from all extraction paths into unified output."
+    },
+
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "documents",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.sessionId }}",
+            "doc_type": "={{ $json.docType }}",
+            "file_type": "={{ $json.fileExtension || 'txt' }}",
+            "extracted_text": "={{ $json.extractedText }}",
+            "file_name": "={{ $json.fileName }}",
+            "telegram_file_id": "={{ $json.fileId }}",
+            "ocr_used": "={{ $json.ocrUsed }}",
+            "extraction_confidence": "={{ $json.extractionConfidence }}"
+          }
+        }
+      },
+      "id": "13-save-document",
+      "name": "💾 Save Document to Supabase",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2440, 400],
+      "credentials": {
+        "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $('🔗 Consolidate Extracted Text').item.json.docType }}",
+              "rightValue": "job_description",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "14-is-jd",
+      "name": "📋 Is Job Description?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2660, 400],
+      "notes": "Routes to JD analysis pipeline vs resume pipeline."
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "=You are an elite Job Description Analyst. Analyze the provided JD comprehensively.\n\nReturn a strict JSON object with these exact fields:\n{\n  \"simplified_jd\": \"3-paragraph plain English summary\",\n  \"role_summary\": { \"title\": \"\", \"level\": \"Junior|Mid|Senior|Lead|Principal|Director\", \"department\": \"\", \"reporting_to\": \"\", \"work_mode\": \"Remote|Hybrid|On-site\", \"employment_type\": \"Full-time|Contract|Internship\" },\n  \"daily_responsibilities\": [],\n  \"required_skills\": { \"must_have\": [], \"good_to_have\": [], \"tools_and_technologies\": [] },\n  \"hidden_expectations\": [],\n  \"technical_topics\": [{ \"topic\": \"\", \"depth_required\": \"Beginner|Intermediate|Advanced|Expert\", \"why_it_matters\": \"\" }],\n  \"behavioral_skills\": [],\n  \"difficulty_level\": { \"score\": 0, \"scale\": \"1-10\", \"reasoning\": \"\" },\n  \"required_experience\": { \"years\": \"\", \"domain\": \"\", \"specific_experience\": [] },\n  \"ats_keywords\": { \"primary\": [], \"secondary\": [], \"action_verbs\": [], \"domain_terms\": [] },\n  \"seven_day_study_plan\": [{ \"day\": 1, \"focus\": \"\", \"topics\": [], \"resources\": [], \"deliverable\": \"\" }],\n  \"red_flags\": [],\n  \"salary_estimate\": { \"range\": \"\", \"currency\": \"USD\", \"basis\": \"Annual\", \"confidence\": \"Low|Medium|High\" }\n}\n\nReturn ONLY valid JSON. No markdown, no explanation."
+            },
+            {
+              "role": "user",
+              "content": "=Analyze this Job Description:\\n\\n{{ $('🔗 Consolidate Extracted Text').item.json.extractedText }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 8000, "temperature": 0.3, "responseFormat": "json_object" }
+      },
+      "id": "15-jd-analyzer",
+      "name": "🧠 STEP 3: JD Analyzer (OpenAI)",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [2880, 280],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 3 - Analyzes JD to extract skills, keywords, study plan, ATS keywords, and more."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// Parse JD analysis and extract company name for research\nconst jdRaw = $input.first().json.message?.content || '{}';\nlet jdAnalysis;\ntry {\n  jdAnalysis = JSON.parse(jdRaw);\n} catch(e) {\n  jdAnalysis = { error: 'Parse failed', raw: jdRaw };\n}\n\nconst sessionData = $('🔗 Consolidate Extracted Text').item.json;\nconst companyName = sessionData.companyName || jdAnalysis?.role_summary?.company || 'Unknown Company';\n\nreturn [{\n  json: {\n    ...sessionData,\n    jdAnalysis,\n    companyName,\n    jdAtsKeywords: jdAnalysis?.ats_keywords || {},\n    roleTitle: jdAnalysis?.role_summary?.title || 'Target Role'\n  }\n}];"
+      },
+      "id": "16-parse-jd",
+      "name": "⚙️ Parse JD Analysis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3100, 280],
+      "notes": "Parses JD JSON output and prepares data for downstream steps."
+    },
+
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "jd_analyses",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.sessionId }}",
+            "company_name": "={{ $json.companyName }}",
+            "role_title": "={{ $json.roleTitle }}",
+            "simplified_jd": "={{ $json.jdAnalysis.simplified_jd }}",
+            "role_summary": "={{ JSON.stringify($json.jdAnalysis.role_summary) }}",
+            "required_skills": "={{ JSON.stringify($json.jdAnalysis.required_skills) }}",
+            "ats_keywords": "={{ JSON.stringify($json.jdAnalysis.ats_keywords) }}",
+            "technical_topics": "={{ JSON.stringify($json.jdAnalysis.technical_topics) }}",
+            "behavioral_skills": "={{ JSON.stringify($json.jdAnalysis.behavioral_skills) }}",
+            "seven_day_plan": "={{ JSON.stringify($json.jdAnalysis.seven_day_study_plan) }}",
+            "full_analysis": "={{ JSON.stringify($json.jdAnalysis) }}",
+            "model_used": "gpt-4o"
+          }
+        }
+      },
+      "id": "17-save-jd-analysis",
+      "name": "💾 Save JD Analysis",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3320, 280],
+      "credentials": {
+        "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" }
+      }
+    },
+
+    {
+      "parameters": {
+        "tool": "tavilySearch",
+        "query": "={{ $('⚙️ Parse JD Analysis').item.json.companyName }} company overview business model products services 2024 2025",
+        "apiKey": { "value": "={{ $env.TAVILY_API_KEY }}" },
+        "searchDepth": "advanced",
+        "maxResults": 10,
+        "includeAnswer": true
+      },
+      "id": "18-tavily-overview",
+      "name": "🌐 Search: Company Overview",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3100, 480],
+      "notes": "Tavily search for company overview. Replace with Tavily node when available.",
+      "parameters": {
+        "url": "https://api.tavily.com/search",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key", "value": "={{ $env.TAVILY_API_KEY }}" },
+            { "name": "query", "value": "={{ $('⚙️ Parse JD Analysis').item.json.companyName }} company overview products business model 2025" },
+            { "name": "search_depth", "value": "advanced" },
+            { "name": "max_results", "value": "8" },
+            { "name": "include_answer", "value": "true" }
+          ]
+        }
+      }
+    },
+
+    {
+      "parameters": {
+        "url": "https://api.tavily.com/search",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key", "value": "={{ $env.TAVILY_API_KEY }}" },
+            { "name": "query", "value": "={{ $('⚙️ Parse JD Analysis').item.json.companyName }} latest news 2025 funding layoffs expansion hiring" },
+            { "name": "search_depth", "value": "advanced" },
+            { "name": "max_results", "value": "8" },
+            { "name": "include_answer", "value": "true" }
+          ]
+        }
+      },
+      "id": "19-tavily-news",
+      "name": "📰 Search: Recent News",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3100, 640],
+      "notes": "Tavily search for company recent news, funding, expansions."
+    },
+
+    {
+      "parameters": {
+        "url": "https://api.tavily.com/search",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key", "value": "={{ $env.TAVILY_API_KEY }}" },
+            { "name": "query", "value": "={{ $('⚙️ Parse JD Analysis').item.json.companyName }} competitors SWOT analysis market position 2025" },
+            { "name": "search_depth", "value": "advanced" },
+            { "name": "max_results", "value": "6" },
+            { "name": "include_answer", "value": "true" }
+          ]
+        }
+      },
+      "id": "20-tavily-competitive",
+      "name": "⚔️ Search: Competitors & SWOT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3100, 800],
+      "notes": "Tavily search for company competitive landscape and SWOT."
+    },
+
+    {
+      "parameters": {
+        "url": "https://api.tavily.com/search",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key", "value": "={{ $env.TAVILY_API_KEY }}" },
+            { "name": "query", "value": "={{ $('⚙️ Parse JD Analysis').item.json.companyName }} culture values leadership CEO team glassdoor review" },
+            { "name": "search_depth", "value": "advanced" },
+            { "name": "max_results", "value": "6" },
+            { "name": "include_answer", "value": "true" }
+          ]
+        }
+      },
+      "id": "21-tavily-culture",
+      "name": "🏢 Search: Culture & Leadership",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3100, 960],
+      "notes": "Tavily search for company culture, values, and leadership."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// COMPANY RESEARCH CONSOLIDATOR\n// Merges all Tavily results and passes to GPT for synthesis\n// ================================================================\nconst jdData = $('⚙️ Parse JD Analysis').item.json;\n\nconst searches = [\n  { type: 'overview', data: $('🌐 Search: Company Overview').item.json },\n  { type: 'news', data: $('📰 Search: Recent News').item.json },\n  { type: 'competitive', data: $('⚔️ Search: Competitors & SWOT').item.json },\n  { type: 'culture', data: $('🏢 Search: Culture & Leadership').item.json }\n];\n\n// Build consolidated search context\nlet searchContext = `Company: ${jdData.companyName}\\n\\n`;\n\nfor (const search of searches) {\n  searchContext += `=== ${search.type.toUpperCase()} ===\\n`;\n  if (search.data?.answer) {\n    searchContext += `AI Summary: ${search.data.answer}\\n`;\n  }\n  if (search.data?.results) {\n    for (const result of (search.data.results || []).slice(0, 5)) {\n      searchContext += `\\nSource: ${result.url}\\n`;\n      searchContext += `Title: ${result.title}\\n`;\n      searchContext += `Content: ${(result.content || '').substring(0, 500)}\\n`;\n    }\n  }\n  searchContext += '\\n';\n}\n\n// Truncate to safe limit\nconst MAX_CONTEXT = 30000;\nif (searchContext.length > MAX_CONTEXT) {\n  searchContext = searchContext.substring(0, MAX_CONTEXT) + '\\n[TRUNCATED]';\n}\n\nreturn [{\n  json: {\n    ...jdData,\n    companySearchContext: searchContext,\n    searchSources: searches.length\n  }\n}];"
+      },
+      "id": "22-consolidate-research",
+      "name": "🔗 Consolidate Search Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3320, 720],
+      "notes": "Merges all 4 Tavily search results into one research context for GPT synthesis."
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a Corporate Intelligence Analyst. Based on the web search results provided, generate a comprehensive company intelligence report for interview preparation. Return ONLY valid JSON matching this structure exactly:\n{\n  \"company_overview\": { \"legal_name\": \"\", \"founded\": \"\", \"headquarters\": \"\", \"ceo\": \"\", \"employee_count\": \"\", \"type\": \"\", \"stock_ticker\": null, \"website\": \"\", \"linkedin\": \"\" },\n  \"business_model\": { \"revenue_streams\": [], \"primary_customers\": [], \"value_proposition\": \"\", \"monetization\": \"\" },\n  \"products_and_services\": [],\n  \"industry_and_market\": { \"industry\": \"\", \"sub_sector\": \"\", \"market_size\": \"\", \"market_position\": \"\", \"key_markets\": [] },\n  \"competitors\": [{ \"name\": \"\", \"how_they_differ\": \"\" }],\n  \"financial_overview\": { \"revenue\": \"\", \"funding\": \"\", \"valuation\": \"\", \"profitability\": \"\", \"recent_financials\": \"\" },\n  \"recent_news\": [{ \"headline\": \"\", \"date\": \"\", \"significance\": \"\", \"url\": \"\" }],\n  \"swot_analysis\": { \"strengths\": [], \"weaknesses\": [], \"opportunities\": [], \"threats\": [] },\n  \"culture_and_values\": { \"stated_values\": [], \"work_environment\": \"\", \"employee_sentiment\": \"\", \"glassdoor_rating\": null, \"notable_perks\": [] },\n  \"leadership\": [{ \"name\": \"\", \"title\": \"\", \"background\": \"\", \"linkedin\": \"\" }],\n  \"hiring_trends\": { \"active_roles\": [], \"growing_teams\": [], \"tech_stack\": [], \"recent_hires\": [], \"layoffs_or_growth\": \"\" },\n  \"interview_talking_points\": [],\n  \"questions_to_ask\": [],\n  \"red_flags\": []\n}\nBase ALL facts on the search results. Use 'Unknown - verify before interview' for missing data. Return ONLY JSON."
+            },
+            {
+              "role": "user",
+              "content": "=Synthesize this company research:\\n\\n{{ $json.companySearchContext }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 6000, "temperature": 0.2, "responseFormat": "json_object" }
+      },
+      "id": "23-company-researcher",
+      "name": "🏭 STEP 4: Company Researcher (GPT)",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [3540, 480],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 4 - Synthesizes Tavily search results into structured company intelligence via GPT-4o."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const companyRaw = $input.first().json.message?.content || '{}';\nlet companyResearch;\ntry { companyResearch = JSON.parse(companyRaw); }\ncatch(e) { companyResearch = { error: 'Parse failed' }; }\n\nconst prevData = $('🔗 Consolidate Search Results').item.json;\nreturn [{ json: { ...prevData, companyResearch } }];"
+      },
+      "id": "24-parse-company",
+      "name": "⚙️ Parse Company Research",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3760, 480]
+    },
+
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "company_research",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.sessionId }}",
+            "company_name": "={{ $json.companyName }}",
+            "overview": "={{ JSON.stringify($json.companyResearch.company_overview) }}",
+            "business_model": "={{ JSON.stringify($json.companyResearch.business_model) }}",
+            "products": "={{ JSON.stringify($json.companyResearch.products_and_services) }}",
+            "industry": "={{ JSON.stringify($json.companyResearch.industry_and_market) }}",
+            "competitors": "={{ JSON.stringify($json.companyResearch.competitors) }}",
+            "financials": "={{ JSON.stringify($json.companyResearch.financial_overview) }}",
+            "recent_news": "={{ JSON.stringify($json.companyResearch.recent_news) }}",
+            "swot": "={{ JSON.stringify($json.companyResearch.swot_analysis) }}",
+            "culture": "={{ JSON.stringify($json.companyResearch.culture_and_values) }}",
+            "leadership": "={{ JSON.stringify($json.companyResearch.leadership) }}",
+            "hiring_trends": "={{ JSON.stringify($json.companyResearch.hiring_trends) }}",
+            "full_research": "={{ JSON.stringify($json.companyResearch) }}",
+            "model_used": "gpt-4o"
+          }
+        }
+      },
+      "id": "25-save-company-research",
+      "name": "💾 Save Company Research",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3980, 480],
+      "credentials": {
+        "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" }
+      }
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a Senior ATS Optimization Expert. Compare the resume against the job description. Return strict JSON:\n{\n  \"ats_score\": { \"score\": 0, \"scale\": 100, \"grade\": \"\", \"breakdown\": { \"keyword_match\": 0, \"skills_alignment\": 0, \"experience_match\": 0, \"education_match\": 0, \"formatting_score\": 0 } },\n  \"overall_match_score\": { \"score\": 0, \"scale\": 100, \"verdict\": \"\", \"summary\": \"\" },\n  \"missing_skills\": { \"critical\": [], \"important\": [], \"nice_to_have\": [] },\n  \"missing_keywords\": [],\n  \"missing_projects\": [{ \"project_type\": \"\", \"why_needed\": \"\", \"suggested_project\": \"\" }],\n  \"weak_bullet_points\": [{ \"original\": \"\", \"issue\": \"\", \"improved\": \"\" }],\n  \"star_stories\": [{ \"situation\": \"\", \"task\": \"\", \"action\": \"\", \"result\": \"\", \"relevant_to_jd\": \"\" }],\n  \"suggested_certifications\": [{ \"name\": \"\", \"provider\": \"\", \"priority\": \"\", \"estimated_time\": \"\" }],\n  \"resume_rewrite_suggestions\": { \"summary_section\": \"\", \"skills_section\": \"\", \"experience_bullets\": [], \"projects_section\": \"\", \"education_section\": \"\" },\n  \"full_resume_rewrite\": \"\",\n  \"keyword_density_analysis\": { \"present_keywords\": [], \"absent_keywords\": [], \"over_used\": [] },\n  \"formatting_issues\": [],\n  \"overall_recommendations\": []\n}\nReturn ONLY valid JSON."
+            },
+            {
+              "role": "user",
+              "content": "=RESUME TEXT:\\n{{ $('🔗 Consolidate Extracted Text').item.json.extractedText }}\\n\\n---\\n\\nJOB DESCRIPTION:\\n{{ $('🔗 Consolidate Extracted Text').item.json.extractedText }}\\n\\n---\\n\\nJD ATS KEYWORDS:\\n{{ JSON.stringify($('⚙️ Parse JD Analysis').item.json.jdAtsKeywords) }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 8000, "temperature": 0.2, "responseFormat": "json_object" }
+      },
+      "id": "26-resume-comparator",
+      "name": "📊 STEP 5: Resume vs JD Comparator",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [2880, 560],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 5 - Compares resume against JD. Runs in parallel with company research."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.message?.content || '{}';\nlet resumeAnalysis;\ntry { resumeAnalysis = JSON.parse(raw); }\ncatch(e) { resumeAnalysis = { error: 'Parse failed', ats_score: { score: 0 } }; }\n\nconst prevData = $('⚙️ Parse JD Analysis').item.json;\nreturn [{ json: { ...prevData, resumeAnalysis, atsScore: resumeAnalysis?.ats_score?.score || 0, matchScore: resumeAnalysis?.overall_match_score?.score || 0 } }];"
+      },
+      "id": "27-parse-resume-analysis",
+      "name": "⚙️ Parse Resume Analysis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3100, 560]
+    },
+
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "resume_analyses",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.sessionId }}",
+            "ats_score": "={{ $json.atsScore }}",
+            "match_score": "={{ $json.matchScore }}",
+            "ats_grade": "={{ $json.resumeAnalysis.ats_score?.grade }}",
+            "missing_skills": "={{ JSON.stringify($json.resumeAnalysis.missing_skills) }}",
+            "missing_keywords": "={{ JSON.stringify($json.resumeAnalysis.missing_keywords) }}",
+            "missing_projects": "={{ JSON.stringify($json.resumeAnalysis.missing_projects) }}",
+            "weak_bullets": "={{ JSON.stringify($json.resumeAnalysis.weak_bullet_points) }}",
+            "improved_bullets": "={{ JSON.stringify($json.resumeAnalysis.weak_bullet_points) }}",
+            "star_stories": "={{ JSON.stringify($json.resumeAnalysis.star_stories) }}",
+            "certifications": "={{ JSON.stringify($json.resumeAnalysis.suggested_certifications) }}",
+            "resume_rewrite": "={{ JSON.stringify($json.resumeAnalysis.resume_rewrite_suggestions) }}",
+            "full_analysis": "={{ JSON.stringify($json.resumeAnalysis) }}",
+            "model_used": "gpt-4o"
+          }
+        }
+      },
+      "id": "28-save-resume-analysis",
+      "name": "💾 Save Resume Analysis",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3320, 560],
+      "credentials": {
+        "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// Wait for both parallel branches and merge\nconst jdData = $('⚙️ Parse JD Analysis').item.json;\nconst companyData = $('⚙️ Parse Company Research').item.json;\nconst resumeData = $('⚙️ Parse Resume Analysis').item.json;\n\nreturn [{\n  json: {\n    sessionId: jdData.sessionId,\n    telegramChatId: jdData.telegramChatId,\n    companyName: jdData.companyName,\n    roleTitle: jdData.roleTitle,\n    jdAnalysis: jdData.jdAnalysis,\n    companyResearch: companyData.companyResearch || {},\n    resumeAnalysis: resumeData.resumeAnalysis || null,\n    atsScore: resumeData.atsScore || null,\n    matchScore: resumeData.matchScore || null,\n    jdAtsKeywords: jdData.jdAtsKeywords,\n    extractedText: jdData.extractedText\n  }\n}];"
+      },
+      "id": "29-merge-branches",
+      "name": "🔀 Merge Analysis Branches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4200, 400],
+      "notes": "Merges JD analysis, company research, and resume analysis into unified context."
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a world-class Interview Coach. Generate a comprehensive interview preparation pack. Return strict JSON with exactly: 20 HR questions (hr_questions), 40 technical questions (technical_questions), 20 company-specific questions (company_specific_questions), resume cross-questions (resume_cross_questions), 5 case questions (case_questions), 5 guesstimates (guesstimates), and interview_strategy.\n\nEach question must have: id, question, model_answer (150-300 words), and follow_up_questions.\nTechnical questions must also have: difficulty, topic, code_snippet (if applicable).\n\nReturn ONLY valid JSON."
+            },
+            {
+              "role": "user",
+              "content": "=Generate interview prep for:\\n\nROLE: {{ $json.roleTitle }}\nCOMPANY: {{ $json.companyName }}\n\nJD ANALYSIS (key data):\n{{ JSON.stringify({ required_skills: $json.jdAnalysis?.required_skills, technical_topics: $json.jdAnalysis?.technical_topics, behavioral_skills: $json.jdAnalysis?.behavioral_skills }) }}\n\nCOMPANY INTELLIGENCE:\n{{ JSON.stringify({ overview: $json.companyResearch?.company_overview, products: $json.companyResearch?.products_and_services?.slice(0,5), culture: $json.companyResearch?.culture_and_values, interview_talking_points: $json.companyResearch?.interview_talking_points }) }}\n\nRESUME ANALYSIS (if available):\n{{ $json.resumeAnalysis ? JSON.stringify({ ats_score: $json.resumeAnalysis.ats_score, missing_skills: $json.resumeAnalysis.missing_skills }) : 'No resume provided' }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 12000, "temperature": 0.4, "responseFormat": "json_object" }
+      },
+      "id": "30-interview-prep",
+      "name": "🎯 STEP 6: Interview Prep Generator",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [4420, 280],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 6 - Generates 80+ interview questions with model answers, follow-ups, cases, and guesstimates."
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a Learning Resource Curator. Recommend the best learning resources for this role. Return strict JSON with: youtube (5+ items), courses (5+ items), books (5+ items), blogs_and_articles (5+ items), github_repos (3+ items), cheat_sheets (5+ items), practice_platforms (3+ items), communities (3+ items). Each with name/title, url, why_recommended, priority. Return ONLY valid JSON."
+            },
+            {
+              "role": "user",
+              "content": "=Recommend resources for:\\n\nROLE: {{ $json.roleTitle }}\nKEY SKILLS: {{ JSON.stringify($json.jdAnalysis?.required_skills?.must_have?.slice(0,10)) }}\nTECHNICAL TOPICS: {{ JSON.stringify($json.jdAnalysis?.technical_topics?.slice(0,8)) }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 5000, "temperature": 0.3, "responseFormat": "json_object" }
+      },
+      "id": "31-resources",
+      "name": "📚 STEP 7: Resources Generator",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [4420, 480],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 7 - Recommends YouTube, courses, books, GitHub repos, cheat sheets, communities."
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a Learning Design Expert. Generate multi-timeline study plans. Return strict JSON with: priority_matrix (urgent_important, important_not_urgent, urgent_not_important, neither), plans.three_day_sprint (3 days, 6hrs/day), plans.seven_day_plan (7 days, 5hrs/day), plans.fourteen_day_plan (14 days, 4hrs/day), plans.thirty_day_plan (4 weeks), daily_checklist_template, progress_tracking. Each day must have morning/afternoon/evening sessions with topics, resources, deliverable. Return ONLY valid JSON."
+            },
+            {
+              "role": "user",
+              "content": "=Create study plan for:\\n\nROLE: {{ $json.roleTitle }}\nMISSING SKILLS: {{ JSON.stringify($json.resumeAnalysis?.missing_skills || $json.jdAnalysis?.required_skills) }}\nDIFFICULTY LEVEL: {{ JSON.stringify($json.jdAnalysis?.difficulty_level) }}\nTECHNICAL TOPICS: {{ JSON.stringify($json.jdAnalysis?.technical_topics?.slice(0,10)) }}\nATS KEYWORDS: {{ JSON.stringify($json.jdAnalysis?.ats_keywords) }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 8000, "temperature": 0.3, "responseFormat": "json_object" }
+      },
+      "id": "32-study-planner",
+      "name": "📅 STEP 8: Study Planner",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [4420, 680],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 8 - Generates 3-day, 7-day, 14-day, 30-day study plans with priority matrix."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// Merge Step 6, 7, 8 outputs\nconst base = $('🔀 Merge Analysis Branches').item.json;\n\nconst parseJson = (node) => {\n  try {\n    const raw = $(node).item.json.message?.content || '{}';\n    return JSON.parse(raw);\n  } catch(e) { return { error: 'parse_failed' }; }\n};\n\nreturn [{\n  json: {\n    ...base,\n    interviewPrep: parseJson('🎯 STEP 6: Interview Prep Generator'),\n    resources: parseJson('📚 STEP 7: Resources Generator'),\n    studyPlan: parseJson('📅 STEP 8: Study Planner')\n  }\n}];"
+      },
+      "id": "33-merge-steps-678",
+      "name": "🔀 Merge Steps 6-7-8",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4640, 480]
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are an expert Cover Letter Writer. Generate a compelling cover letter. Return strict JSON with: cover_letter (subject_line, salutation, opening_hook, body_paragraph_1, body_paragraph_2, body_paragraph_3, closing_paragraph, call_to_action, sign_off), full_letter_text (350-450 words), email_subject, email_body_short_version, tone_analysis, personalization_elements, keywords_included, alternative_openings. Must avoid clichés. Return ONLY valid JSON."
+            },
+            {
+              "role": "user",
+              "content": "=Generate cover letter:\\n\nROLE: {{ $json.roleTitle }}\nCOMPANY: {{ $json.companyName }}\nCOMPANY VALUES: {{ JSON.stringify($json.companyResearch?.culture_and_values?.stated_values) }}\nJD SUMMARY: {{ $json.jdAnalysis?.simplified_jd }}\nCANDIDATE PROFILE: {{ $json.resumeAnalysis ? JSON.stringify({ star_stories: $json.resumeAnalysis.star_stories?.slice(0,3), ats_score: $json.resumeAnalysis.ats_score }) : 'Resume not provided - generate generic strong letter' }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 4000, "temperature": 0.5, "responseFormat": "json_object" }
+      },
+      "id": "34-cover-letter",
+      "name": "✉️ STEP 9: Cover Letter Generator",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [4860, 280],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 9 - Generates personalized cover letter with multiple versions and tone analysis."
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "modelId": { "__rl": true, "value": "gpt-4o", "mode": "list", "cachedResultName": "gpt-4o" },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a LinkedIn Outreach Specialist. Generate LinkedIn messages. Return strict JSON with: connection_request_note (to_recruiter ≤300 chars, to_hiring_manager ≤300 chars, to_employee_same_role ≤300 chars, to_alumni ≤300 chars), follow_up_sequence (day_3, day_7, day_14), inmail_message (subject, body ≤200 words), after_interview_thank_you (same_day, day_2_personalized), referral_request_message, informational_interview_request, job_posting_comment_template, best_times_to_send, dos, donts, personalization_tips. Return ONLY valid JSON."
+            },
+            {
+              "role": "user",
+              "content": "=Generate LinkedIn messages for:\\n\nROLE: {{ $json.roleTitle }}\nCOMPANY: {{ $json.companyName }}\nRECENT NEWS: {{ JSON.stringify($json.companyResearch?.recent_news?.slice(0,2)) }}\nCULTURE: {{ JSON.stringify($json.companyResearch?.culture_and_values?.stated_values) }}"
+            }
+          ]
+        },
+        "options": { "maxTokens": 3000, "temperature": 0.5, "responseFormat": "json_object" }
+      },
+      "id": "35-linkedin-messages",
+      "name": "💼 STEP 10: LinkedIn Message Generator",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.7,
+      "position": [4860, 480],
+      "credentials": {
+        "openAiApi": { "id": "OPENAI_CRED_ID", "name": "OpenAI API" }
+      },
+      "notes": "Step 10 - Generates LinkedIn connection notes, follow-ups, InMail, and thank-you messages."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// FINAL REPORT ASSEMBLER\n// STEP 11: Merge everything into unified placement report\n// ================================================================\nconst base = $('🔀 Merge Steps 6-7-8').item.json;\n\nconst parseNode = (nodeName) => {\n  try {\n    const raw = $(nodeName).item.json.message?.content || '{}';\n    return JSON.parse(raw);\n  } catch(e) { return {}; }\n};\n\nconst coverLetter = parseNode('✉️ STEP 9: Cover Letter Generator');\nconst linkedinMessages = parseNode('💼 STEP 10: LinkedIn Message Generator');\n\nconst reportJson = {\n  metadata: {\n    session_id: base.sessionId,\n    generated_at: new Date().toISOString(),\n    company: base.companyName,\n    role: base.roleTitle,\n    version: '1.0.0'\n  },\n  executive_summary: {\n    ats_score: base.atsScore,\n    match_score: base.matchScore,\n    role: base.roleTitle,\n    company: base.companyName,\n    difficulty: base.jdAnalysis?.difficulty_level,\n    verdict: base.matchScore >= 80 ? 'Excellent Match' : base.matchScore >= 60 ? 'Good Match' : base.matchScore >= 40 ? 'Fair Match' : 'Needs Work',\n    top_3_gaps: base.resumeAnalysis?.missing_skills?.critical?.slice(0, 3) || [],\n    immediate_actions: [\n      `Apply for ${base.roleTitle} at ${base.companyName}`,\n      `Add ${(base.resumeAnalysis?.missing_keywords || []).slice(0,5).join(', ')} to resume`,\n      'Complete 7-day study plan',\n      'Send LinkedIn connection request to recruiter'\n    ]\n  },\n  company_intelligence: base.companyResearch,\n  jd_analysis: base.jdAnalysis,\n  resume_analysis: base.resumeAnalysis,\n  interview_preparation: base.interviewPrep,\n  study_plan: base.studyPlan,\n  resources: base.resources,\n  cover_letter: coverLetter,\n  linkedin_messages: linkedinMessages,\n  action_checklist: [\n    { task: 'Review JD analysis and simplification', priority: 'High', timeframe: 'Today', done: false },\n    { task: 'Update resume with missing keywords', priority: 'High', timeframe: 'Today', done: false },\n    { task: 'Send LinkedIn connection request to recruiter', priority: 'High', timeframe: 'Today', done: false },\n    { task: 'Start 7-day study plan', priority: 'High', timeframe: 'This week', done: false },\n    { task: 'Practice top 20 HR questions', priority: 'High', timeframe: 'Day 2-3', done: false },\n    { task: 'Practice top 20 technical questions', priority: 'High', timeframe: 'Day 3-5', done: false },\n    { task: 'Research company leadership and products', priority: 'Medium', timeframe: 'Day 2', done: false },\n    { task: 'Prepare STAR stories from resume', priority: 'Medium', timeframe: 'Day 3', done: false },\n    { task: 'Customize cover letter', priority: 'Medium', timeframe: 'Day 1', done: false },\n    { task: 'Submit application with tailored resume', priority: 'High', timeframe: 'Day 1-2', done: false },\n    { task: 'Mock interview practice', priority: 'High', timeframe: 'Day 5-7', done: false },\n    { task: 'Prepare questions for interviewer', priority: 'Medium', timeframe: 'Before interview', done: false }\n  ]\n};\n\nreturn [{ json: { ...base, reportJson, coverLetter, linkedinMessages } }];"
+      },
+      "id": "36-report-assembler",
+      "name": "📋 STEP 11: Final Report Assembler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [5080, 400],
+      "notes": "Step 11 - Assembles all analysis outputs into a structured Final Placement Report."
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// MARKDOWN REPORT GENERATOR\n// Converts JSON report to beautiful Markdown\n// ================================================================\nconst data = $input.first().json;\nconst r = data.reportJson;\nconst jd = r.jd_analysis || {};\nconst co = r.company_intelligence || {};\nconst ra = r.resume_analysis || {};\nconst ip = r.interview_preparation || {};\nconst sp = r.study_plan || {};\nconst res = r.resources || {};\nconst cl = r.cover_letter || {};\nconst lm = r.linkedin_messages || {};\nconst es = r.executive_summary || {};\n\nconst now = new Date();\nconst dateStr = now.toLocaleDateString('en-IN', { year: 'numeric', month: 'long', day: 'numeric' });\n\nlet md = `# 🎯 AI Placement Coach — Final Report\n\n**Generated:** ${dateStr}  \n**Session:** ${r.metadata?.session_id}  \n**Company:** ${r.metadata?.company}  \n**Role:** ${r.metadata?.role}  \n\n---\n\n## 📊 Executive Summary\n\n| Metric | Score |\n|--------|-------|\n| ATS Score | ${es.ats_score || 'N/A'}/100 |\n| Match Score | ${es.match_score || 'N/A'}/100 |\n| Verdict | ${es.verdict || 'N/A'} |\n| Difficulty | ${jd.difficulty_level?.score || 'N/A'}/10 |\n\n### Immediate Action Items\n${(es.immediate_actions || []).map((a, i) => `${i+1}. ${a}`).join('\\n')}\n\n---\n\n## 🏢 Company Intelligence\n\n**${co.company_overview?.legal_name || r.metadata?.company}**  \n${co.company_overview?.headquarters || ''} | Founded: ${co.company_overview?.founded || 'N/A'}  \nCEO: ${co.company_overview?.ceo || 'N/A'} | Employees: ${co.company_overview?.employee_count || 'N/A'}\n\n### Business Model\n${co.business_model?.value_proposition || ''}\n\n### SWOT Analysis\n**Strengths:** ${(co.swot_analysis?.strengths || []).join(', ')}  \n**Weaknesses:** ${(co.swot_analysis?.weaknesses || []).join(', ')}  \n**Opportunities:** ${(co.swot_analysis?.opportunities || []).join(', ')}  \n**Threats:** ${(co.swot_analysis?.threats || []).join(', ')}\n\n---\n\n## 📋 JD Analysis\n\n**Role:** ${jd.role_summary?.title || ''}  \n**Level:** ${jd.role_summary?.level || ''}  \n**Work Mode:** ${jd.role_summary?.work_mode || ''}  \n**Difficulty:** ${jd.difficulty_level?.score || 'N/A'}/10\n\n### Simplified JD\n${jd.simplified_jd || ''}\n\n### Must-Have Skills\n${(jd.required_skills?.must_have || []).map(s => `- ${s}`).join('\\n')}\n\n### ATS Keywords (Primary)\n${(jd.ats_keywords?.primary || []).map(k => `\`${k}\``).join(', ')}\n\n---\n\n## 📄 Resume Analysis\n\n${ra.ats_score ? `**ATS Score:** ${ra.ats_score.score}/100 (Grade: ${ra.ats_score.grade})  \n**Match Score:** ${ra.overall_match_score?.score}/100 — ${ra.overall_match_score?.verdict}` : '*Resume not provided*'}\n\n${ra.missing_skills ? `### Missing Critical Skills\n${(ra.missing_skills.critical || []).map(s => `- ❌ ${s}`).join('\\n')}` : ''}\n\n${ra.missing_keywords ? `### Missing ATS Keywords\n${(ra.missing_keywords || []).map(k => `\`${k}\``).join(', ')}` : ''}\n\n---\n\n## 🎙️ Interview Preparation\n\n**Total Questions:** ${[\n  (ip.hr_questions || []).length,\n  (ip.technical_questions || []).length,\n  (ip.company_specific_questions || []).length\n].reduce((a,b) => a+b, 0)}+\n\n### Sample HR Questions\n${(ip.hr_questions || []).slice(0, 5).map((q, i) => `**${i+1}. ${q.question}**\\n> ${(q.model_answer || '').substring(0, 200)}...`).join('\\n\\n')}\n\n### Sample Technical Questions\n${(ip.technical_questions || []).slice(0, 5).map((q, i) => `**${i+1}. [${q.difficulty}] ${q.question}**\\n> ${(q.model_answer || '').substring(0, 200)}...`).join('\\n\\n')}\n\n---\n\n## 📅 Study Plan Summary\n\n### Priority Matrix\n🔴 **Urgent + Important:** ${(sp.priority_matrix?.urgent_important || []).join(', ')}  \n🟡 **Important, Not Urgent:** ${(sp.priority_matrix?.important_not_urgent || []).join(', ')}\n\n### 7-Day Plan Overview\n${(sp.plans?.seven_day_plan?.days || []).map((d, i) => `**Day ${i+1}:** ${d.theme || d.focus || 'Study'}`).join('\\n')}\n\n---\n\n## 📚 Resources\n\n### Top YouTube Channels\n${(res.youtube || []).slice(0, 5).map(y => `- [${y.title || y.channel}](${y.url || '#'}) — ${y.why_recommended}`).join('\\n')}\n\n### Top Courses\n${(res.courses || []).slice(0, 5).map(c => `- **${c.title}** (${c.platform}) — ${c.why_recommended}`).join('\\n')}\n\n---\n\n## ✉️ Cover Letter\n\n${cl.full_letter_text || 'See JSON for cover letter'}\n\n---\n\n## 💼 LinkedIn Messages\n\n### Connection Request (Recruiter)\n> ${lm.connection_request_note?.to_recruiter || ''}\n\n### InMail\n**Subject:** ${lm.inmail_message?.subject || ''}  \n${lm.inmail_message?.body || ''}\n\n---\n\n## ✅ Action Checklist\n\n${(r.action_checklist || []).map(item => `- [ ] **[${item.priority}]** ${item.task} — *${item.timeframe}*`).join('\\n')}\n\n---\n\n*Generated by AI Placement Coach | Powered by GPT-4o + Tavily*\n`;\n\nreturn [{ json: { ...data, reportMarkdown: md } }];"
+      },
+      "id": "37-markdown-generator",
+      "name": "📝 Generate Markdown Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [5300, 280],
+      "notes": "Generates a well-formatted Markdown report from the assembled JSON data."
+    },
+
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "final_reports",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.sessionId }}",
+            "report_json": "={{ JSON.stringify($json.reportJson) }}",
+            "report_markdown": "={{ $json.reportMarkdown }}"
+          }
+        }
+      },
+      "id": "38-save-report",
+      "name": "💾 Save Final Report",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [5300, 480],
+      "credentials": {
+        "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// TELEGRAM RESPONSE FORMATTER\n// Formats output into Telegram-sized messages (4096 char limit)\n// ================================================================\nconst data = $('📝 Generate Markdown Report').item.json;\nconst r = data.reportJson;\nconst es = r.executive_summary || {};\nconst jd = r.jd_analysis || {};\nconst ra = r.resume_analysis || {};\nconst co = r.company_intelligence || {};\n\n// Message 1: Executive Summary\nconst msg1 = `🎯 *AI Placement Coach — Results Ready!*\n\n📊 *Score Card*\n▪️ ATS Score: *${es.ats_score || 'N/A'}/100*\n▪️ Match Score: *${es.match_score || 'N/A'}/100*\n▪️ Verdict: *${es.verdict || 'Analysis Complete'}*\n▪️ Role Difficulty: *${jd.difficulty_level?.score || 'N/A'}/10*\n\n🏢 *${r.metadata?.company}* | 💼 *${r.metadata?.role}*\n\n✅ *Immediate Actions:*\n${(es.immediate_actions || []).map((a, i) => `${i+1}\\. ${a.replace(/[_*\\[\\]()~\`>#+\\-=|{}.!]/g, '\\\\$&')}`).join('\\n')}\n\n_Full report below in separate messages..._`;\n\n// Message 2: JD Summary\nconst jdSummary = (jd.simplified_jd || 'JD analysis complete.').substring(0, 600);\nconst msg2 = `📋 *Job Description Analysis*\n\n${jdSummary.replace(/[_*\\[\\]()~\`>#+\\-=|{}.!]/g, '\\\\$&')}...\n\n🎯 *Must-Have Skills:*\n${(jd.required_skills?.must_have || []).slice(0, 8).map(s => `• ${s}`).join('\\n')}\n\n🔑 *Key ATS Keywords:*\n${(jd.ats_keywords?.primary || []).slice(0, 12).join(', ')}`;\n\n// Message 3: Company Intel\nconst msg3 = `🏭 *Company Intelligence: ${r.metadata?.company}*\n\n🌐 ${co.company_overview?.headquarters || 'N/A'} | Founded: ${co.company_overview?.founded || 'N/A'}\n👤 CEO: ${co.company_overview?.ceo || 'N/A'}\n\n💼 *Value Proposition:*\n${(co.business_model?.value_proposition || 'See full report').substring(0, 300)}\n\n📰 *Latest News:*\n${(co.recent_news || []).slice(0, 3).map(n => `• ${(n.headline || '').substring(0, 100)}`).join('\\n')}\n\n💪 *Strengths:* ${(co.swot_analysis?.strengths || []).slice(0, 3).join(', ')}\n⚠️ *Threats:* ${(co.swot_analysis?.threats || []).slice(0, 2).join(', ')}`;\n\n// Message 4: Resume gaps + Cover Letter preview\nconst msg4 = `📄 *Resume Analysis*\n\n${ra.ats_score ? `ATS: *${ra.ats_score.score}/100* | Match: *${ra.overall_match_score?.score}/100*` : '🔔 No resume provided — analysis based on JD only'}\n\n❌ *Critical Missing Skills:*\n${(ra.missing_skills?.critical || ['N/A - no resume uploaded']).slice(0, 5).map(s => `• ${s}`).join('\\n')}\n\n🔑 *Missing Keywords:*\n${(ra.missing_keywords || []).slice(0, 10).join(', ') || 'N/A'}\n\n✉️ *Cover Letter (Preview):*\n_${(data.coverLetter?.full_letter_text || '').substring(0, 300)}_...`;\n\n// Message 5: Interview prep teaser\nconst hrQs = (r.interview_preparation?.hr_questions || []);\nconst techQs = (r.interview_preparation?.technical_questions || []);\nconst msg5 = `🎙️ *Interview Preparation*\n\n📊 ${hrQs.length} HR | ${techQs.length} Technical | ${(r.interview_preparation?.company_specific_questions || []).length} Company Questions\n\n*Top 3 HR Questions:*\n${hrQs.slice(0, 3).map((q, i) => `${i+1}\\. ${q.question}`).join('\\n\\n')}\n\n*Top 3 Technical Questions:*\n${techQs.slice(0, 3).map((q, i) => `${i+1}\\. \\[${q.difficulty}\\] ${q.question}`).join('\\n\\n')}\n\n_Full Q&A pack included in JSON download_`;\n\n// Message 6: LinkedIn + Study plan teaser\nconst lm = data.linkedinMessages?.connection_request_note || {};\nconst msg6 = `💼 *LinkedIn Message (Recruiter)*\n\n_${(lm.to_recruiter || 'See full report').substring(0, 280)}_\n\n📅 *Study Plan Preview*\n• 3-Day Sprint: High-priority topics\n• 7-Day Plan: Core + company prep\n• 14-Day Plan: Deep dive + practice\n• 30-Day Plan: Mastery + portfolio\n\n✅ *Action Checklist: ${(r.action_checklist || []).length} items ready*\n\n📦 *Your complete report is attached as:*\n• 📄 placement_report.json\n• 📝 placement_report.md`;\n\nreturn [{\n  json: {\n    ...data,\n    telegramMessages: [msg1, msg2, msg3, msg4, msg5, msg6],\n    telegramChatId: data.telegramChatId\n  }\n}];"
+      },
+      "id": "39-format-telegram",
+      "name": "📱 Format Telegram Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [5520, 280],
+      "notes": "Formats report into 6 Telegram messages respecting the 4096 char limit per message."
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $json.telegramChatId }}",
+        "text": "={{ $json.telegramMessages[0] }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "40-send-msg1",
+      "name": "📤 Send: Score Card",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [5740, 200],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('📱 Format Telegram Messages').item.json.telegramChatId }}",
+        "text": "={{ $('📱 Format Telegram Messages').item.json.telegramMessages[1] }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "41-send-msg2",
+      "name": "📤 Send: JD Analysis",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [5740, 320],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('📱 Format Telegram Messages').item.json.telegramChatId }}",
+        "text": "={{ $('📱 Format Telegram Messages').item.json.telegramMessages[2] }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "42-send-msg3",
+      "name": "📤 Send: Company Intel",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [5740, 440],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('📱 Format Telegram Messages').item.json.telegramChatId }}",
+        "text": "={{ $('📱 Format Telegram Messages').item.json.telegramMessages[3] }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "43-send-msg4",
+      "name": "📤 Send: Resume Analysis",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [5740, 560],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('📱 Format Telegram Messages').item.json.telegramChatId }}",
+        "text": "={{ $('📱 Format Telegram Messages').item.json.telegramMessages[4] }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "44-send-msg5",
+      "name": "📤 Send: Interview Prep",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [5740, 680],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('📱 Format Telegram Messages').item.json.telegramChatId }}",
+        "text": "={{ $('📱 Format Telegram Messages').item.json.telegramMessages[5] }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "45-send-msg6",
+      "name": "📤 Send: LinkedIn + Study Plan",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [5740, 800],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('📱 Format Telegram Messages').item.json.telegramChatId }}",
+        "resource": "message",
+        "operation": "sendDocument",
+        "binaryPropertyName": "data",
+        "additionalFields": {
+          "caption": "📄 *Full Placement Report (JSON)*\nContains all data: JD analysis, ATS score, 80+ interview questions, study plans, cover letter & more.",
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "46-send-json-file",
+      "name": "📤 Send: JSON Report File",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [5960, 600],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } },
+      "notes": "Sends the full JSON report as a downloadable file attachment."
+    },
+
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "sessions",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "complete",
+            "completed_at": "={{ new Date().toISOString() }}"
+          }
+        },
+        "where": {
+          "values": [
+            { "column": "session_id", "value": "={{ $('📱 Format Telegram Messages').item.json.sessionId }}" }
+          ]
+        }
+      },
+      "id": "47-complete-session",
+      "name": "✅ Mark Session Complete",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [6180, 400],
+      "credentials": { "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" } }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ================================================================\n// ERROR HANDLER\n// Catches workflow errors and notifies user via Telegram\n// ================================================================\nconst error = $input.first().json;\nconst sessionId = error.sessionId || 'unknown';\nconst errorMsg = error.error?.message || error.message || 'Unknown error';\nconst nodeName = error.nodeName || 'Unknown Node';\n\nreturn [{\n  json: {\n    sessionId,\n    errorMessage: errorMsg,\n    errorNode: nodeName,\n    notificationText: `⚠️ *AI Placement Coach — Error*\\n\\nSomething went wrong during analysis.\\n\\n*Error:* ${errorMsg.substring(0, 200)}\\n*Session:* \\`${sessionId}\\`\\n\\nPlease try again or contact support.`,\n    chatId: error.telegramChatId || ''\n  }\n}];"
+      },
+      "id": "48-error-handler",
+      "name": "⚠️ Error Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3000, 1100],
+      "notes": "Global error handler — catches failures from any step and sends user notification."
+    },
+
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "error_logs",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.sessionId }}",
+            "workflow_node": "={{ $json.errorNode }}",
+            "error_message": "={{ $json.errorMessage }}"
+          }
+        }
+      },
+      "id": "49-log-error",
+      "name": "💾 Log Error to Supabase",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3220, 1100],
+      "credentials": { "postgres": { "id": "SUPABASE_CRED_ID", "name": "Supabase PostgreSQL" } }
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $('⚠️ Error Handler').item.json.chatId }}",
+        "text": "={{ $('⚠️ Error Handler').item.json.notificationText }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "50-send-error-msg",
+      "name": "📤 Send Error Notification",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [3440, 1100],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// Handle unknown document types gracefully\nconst data = $input.first().json;\nreturn [{\n  json: {\n    ...data,\n    notificationText: `🤔 *AI Placement Coach*\\n\\nI couldn't identify your document type.\\n\\n*Please send one of:*\\n📄 A PDF/DOCX Resume\\n📋 A PDF/DOCX/TXT Job Description\\n🖼️ An image of either\\n💬 Job Description text (paste directly)\\n\\n*Tip:* Caption your file with 'resume' or 'jd' to help me identify it!`\n  }\n}];"
+      },
+      "id": "51-unknown-type-handler",
+      "name": "❓ Unknown Document Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2880, 720]
+    },
+
+    {
+      "parameters": {
+        "chatId": "={{ $json.telegramChatId }}",
+        "text": "={{ $json.notificationText }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "52-send-unknown-msg",
+      "name": "📤 Send: Unknown Type Message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [3100, 720],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED_ID", "name": "Telegram Bot API" } }
+    }
+
+  ],
+
+  "connections": {
+    "📱 Telegram Bot Trigger": {
+      "main": [[{ "node": "🔑 Session Manager", "type": "main", "index": 0 }]]
+    },
+    "🔑 Session Manager": {
+      "main": [
+        [{ "node": "💾 Save Session to Supabase", "type": "main", "index": 0 }],
+        [{ "node": "📤 Send Acknowledgement", "type": "main", "index": 0 }]
+      ]
+    },
+    "💾 Save Session to Supabase": {
+      "main": [[{ "node": "📎 Has File?", "type": "main", "index": 0 }]]
+    },
+    "📎 Has File?": {
+      "main": [
+        [{ "node": "⬇️ Download File from Telegram", "type": "main", "index": 0 }],
+        [{ "node": "🔍 STEP 1: Detect Document Type", "type": "main", "index": 0 }]
+      ]
+    },
+    "⬇️ Download File from Telegram": {
+      "main": [[{ "node": "🔍 STEP 1: Detect Document Type", "type": "main", "index": 0 }]]
+    },
+    "🔍 STEP 1: Detect Document Type": {
+      "main": [[{ "node": "📄 STEP 2: Text Extraction Router", "type": "main", "index": 0 }]]
+    },
+    "📄 STEP 2: Text Extraction Router": {
+      "main": [[{ "node": "🖼️ Needs OCR?", "type": "main", "index": 0 }]]
+    },
+    "🖼️ Needs OCR?": {
+      "main": [
+        [{ "node": "👁️ OCR via OpenAI Vision", "type": "main", "index": 0 }],
+        [{ "node": "📑 Extract PDF/DOCX Text", "type": "main", "index": 0 }]
+      ]
+    },
+    "👁️ OCR via OpenAI Vision": {
+      "main": [[{ "node": "🔗 Consolidate Extracted Text", "type": "main", "index": 0 }]]
+    },
+    "📑 Extract PDF/DOCX Text": {
+      "main": [[{ "node": "🔗 Consolidate Extracted Text", "type": "main", "index": 0 }]]
+    },
+    "🔗 Consolidate Extracted Text": {
+      "main": [[{ "node": "💾 Save Document to Supabase", "type": "main", "index": 0 }]]
+    },
+    "💾 Save Document to Supabase": {
+      "main": [[{ "node": "📋 Is Job Description?", "type": "main", "index": 0 }]]
+    },
+    "📋 Is Job Description?": {
+      "main": [
+        [{ "node": "🧠 STEP 3: JD Analyzer (OpenAI)", "type": "main", "index": 0 }],
+        [{ "node": "❓ Unknown Document Handler", "type": "main", "index": 0 }]
+      ]
+    },
+    "🧠 STEP 3: JD Analyzer (OpenAI)": {
+      "main": [[{ "node": "⚙️ Parse JD Analysis", "type": "main", "index": 0 }]]
+    },
+    "⚙️ Parse JD Analysis": {
+      "main": [
+        [{ "node": "💾 Save JD Analysis", "type": "main", "index": 0 }],
+        [{ "node": "🌐 Search: Company Overview", "type": "main", "index": 0 }],
+        [{ "node": "📰 Search: Recent News", "type": "main", "index": 0 }],
+        [{ "node": "⚔️ Search: Competitors & SWOT", "type": "main", "index": 0 }],
+        [{ "node": "🏢 Search: Culture & Leadership", "type": "main", "index": 0 }],
+        [{ "node": "📊 STEP 5: Resume vs JD Comparator", "type": "main", "index": 0 }]
+      ]
+    },
+    "🌐 Search: Company Overview": {
+      "main": [[{ "node": "🔗 Consolidate Search Results", "type": "main", "index": 0 }]]
+    },
+    "📰 Search: Recent News": {
+      "main": [[{ "node": "🔗 Consolidate Search Results", "type": "main", "index": 0 }]]
+    },
+    "⚔️ Search: Competitors & SWOT": {
+      "main": [[{ "node": "🔗 Consolidate Search Results", "type": "main", "index": 0 }]]
+    },
+    "🏢 Search: Culture & Leadership": {
+      "main": [[{ "node": "🔗 Consolidate Search Results", "type": "main", "index": 0 }]]
+    },
+    "🔗 Consolidate Search Results": {
+      "main": [[{ "node": "🏭 STEP 4: Company Researcher (GPT)", "type": "main", "index": 0 }]]
+    },
+    "🏭 STEP 4: Company Researcher (GPT)": {
+      "main": [[{ "node": "⚙️ Parse Company Research", "type": "main", "index": 0 }]]
+    },
+    "⚙️ Parse Company Research": {
+      "main": [[{ "node": "💾 Save Company Research", "type": "main", "index": 0 }]]
+    },
+    "📊 STEP 5: Resume vs JD Comparator": {
+      "main": [[{ "node": "⚙️ Parse Resume Analysis", "type": "main", "index": 0 }]]
+    },
+    "⚙️ Parse Resume Analysis": {
+      "main": [[{ "node": "💾 Save Resume Analysis", "type": "main", "index": 0 }]]
+    },
+    "💾 Save JD Analysis": {
+      "main": [[{ "node": "🔀 Merge Analysis Branches", "type": "main", "index": 0 }]]
+    },
+    "💾 Save Company Research": {
+      "main": [[{ "node": "🔀 Merge Analysis Branches", "type": "main", "index": 0 }]]
+    },
+    "💾 Save Resume Analysis": {
+      "main": [[{ "node": "🔀 Merge Analysis Branches", "type": "main", "index": 0 }]]
+    },
+    "🔀 Merge Analysis Branches": {
+      "main": [
+        [{ "node": "🎯 STEP 6: Interview Prep Generator", "type": "main", "index": 0 }],
+        [{ "node": "📚 STEP 7: Resources Generator", "type": "main", "index": 0 }],
+        [{ "node": "📅 STEP 8: Study Planner", "type": "main", "index": 0 }]
+      ]
+    },
+    "🎯 STEP 6: Interview Prep Generator": {
+      "main": [[{ "node": "🔀 Merge Steps 6-7-8", "type": "main", "index": 0 }]]
+    },
+    "📚 STEP 7: Resources Generator": {
+      "main": [[{ "node": "🔀 Merge Steps 6-7-8", "type": "main", "index": 0 }]]
+    },
+    "📅 STEP 8: Study Planner": {
+      "main": [[{ "node": "🔀 Merge Steps 6-7-8", "type": "main", "index": 0 }]]
+    },
+    "🔀 Merge Steps 6-7-8": {
+      "main": [
+        [{ "node": "✉️ STEP 9: Cover Letter Generator", "type": "main", "index": 0 }],
+        [{ "node": "💼 STEP 10: LinkedIn Message Generator", "type": "main", "index": 0 }]
+      ]
+    },
+    "✉️ STEP 9: Cover Letter Generator": {
+      "main": [[{ "node": "📋 STEP 11: Final Report Assembler", "type": "main", "index": 0 }]]
+    },
+    "💼 STEP 10: LinkedIn Message Generator": {
+      "main": [[{ "node": "📋 STEP 11: Final Report Assembler", "type": "main", "index": 0 }]]
+    },
+    "📋 STEP 11: Final Report Assembler": {
+      "main": [
+        [{ "node": "📝 Generate Markdown Report", "type": "main", "index": 0 }],
+        [{ "node": "💾 Save Final Report", "type": "main", "index": 0 }]
+      ]
+    },
+    "📝 Generate Markdown Report": {
+      "main": [[{ "node": "📱 Format Telegram Messages", "type": "main", "index": 0 }]]
+    },
+    "📱 Format Telegram Messages": {
+      "main": [
+        [{ "node": "📤 Send: Score Card", "type": "main", "index": 0 }],
+        [{ "node": "📤 Send: JD Analysis", "type": "main", "index": 0 }],
+        [{ "node": "📤 Send: Company Intel", "type": "main", "index": 0 }],
+        [{ "node": "📤 Send: Resume Analysis", "type": "main", "index": 0 }],
+        [{ "node": "📤 Send: Interview Prep", "type": "main", "index": 0 }],
+        [{ "node": "📤 Send: LinkedIn + Study Plan", "type": "main", "index": 0 }]
+      ]
+    },
+    "📤 Send: LinkedIn + Study Plan": {
+      "main": [[{ "node": "📤 Send: JSON Report File", "type": "main", "index": 0 }]]
+    },
+    "📤 Send: JSON Report File": {
+      "main": [[{ "node": "✅ Mark Session Complete", "type": "main", "index": 0 }]]
+    },
+    "❓ Unknown Document Handler": {
+      "main": [[{ "node": "📤 Send: Unknown Type Message", "type": "main", "index": 0 }]]
+    },
+    "⚠️ Error Handler": {
+      "main": [[{ "node": "💾 Log Error to Supabase", "type": "main", "index": 0 }]]
+    },
+    "💾 Log Error to Supabase": {
+      "main": [[{ "node": "📤 Send Error Notification", "type": "main", "index": 0 }]]
+    }
+  },
+
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "ai-placement-coach-error-handler",
+    "timezone": "Asia/Kolkata",
+    "executionTimeout": 600,
+    "saveExecutionProgress": true
+  },
+
+  "staticData": null,
+  "tags": ["ai", "telegram", "placement", "career", "openai", "supabase", "tavily", "production"],
+  "triggerCount": 0,
+  "updatedAt": "2026-07-31T04:42:22.000Z",
+  "versionId": "1.0.0",
+
+  "meta": {
+    "instanceId": "ai-placement-coach-v1",
+    "templateId": "ai-placement-coach",
+    "templateCredsSetupCompleted": false,
+    "description": "Full AI Placement Coach — Telegram bot that analyzes JDs, compares resumes, researches companies, and generates interview prep, study plans, cover letters, and LinkedIn messages."
+  },
+
+  "_instructions": {
+    "credentials_required": {
+      "TELEGRAM_CRED_ID": "Create Telegram Bot API credential with your bot token from @BotFather",
+      "OPENAI_CRED_ID": "Create OpenAI API credential with your API key",
+      "SUPABASE_CRED_ID": "Create PostgreSQL credential pointing to your Supabase database"
+    },
+    "environment_variables": {
+      "TAVILY_API_KEY": "Your Tavily API key from tavily.com"
+    },
+    "setup_steps": [
+      "1. Import this JSON into n8n via Settings > Import Workflow",
+      "2. Run supabase_schema.sql in your Supabase SQL editor",
+      "3. Create credentials for Telegram, OpenAI, and Supabase PostgreSQL",
+      "4. Set TAVILY_API_KEY environment variable in n8n",
+      "5. Replace TELEGRAM_CRED_ID, OPENAI_CRED_ID, SUPABASE_CRED_ID with actual credential IDs",
+      "6. Activate the workflow",
+      "7. Set your Telegram webhook via: https://api.telegram.org/bot<TOKEN>/setWebhook?url=<N8N_URL>/webhook/ai-placement-coach-webhook"
+    ]
+  }
+}
